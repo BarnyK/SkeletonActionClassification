@@ -5,7 +5,7 @@ from typing import Union
 import cv2
 import numpy as np
 
-from pose_estimation import every_nth_frame
+from shared.video import every_nth_frame
 from shared.read_skeleton import read_skeleton
 from shared.skeletons import drawn_limbs_map, draw_preparation_func_map
 from shared.structs import SkeletonData, FrameData
