@@ -1,17 +1,15 @@
-import concurrent.futures
-import time
+from __future__ import annotations
 
 import numpy as np
 
-from shared.structs import SkeletonData, FrameData, Body
+from shared.structs import Body, FrameData, SkeletonData
 
 """
-Code adapted from the AlphaPose repository.
-Changed to match the implementation
+Parametric Pose NMS adapted from the AlphaPose repository.
 """
 
 mu = 1.7
-delta1 = 1
+delta1 = 1.0
 delta2 = 2.65
 gamma = 22.48
 matchThreds = 5
@@ -20,237 +18,192 @@ alpha = 0.1
 
 
 def get_parametric_distance(
-        i: int, all_preds: np.ndarray, keypoint_scores: np.ndarray, ref_dist: float,
-):
-    pick_preds = all_preds[i]
-    pred_scores = keypoint_scores[i]
-    # Distance between selected and all other points
-    dist = np.sqrt(np.sum(np.power(pick_preds[np.newaxis, :] - all_preds, 2), axis=2))
-    mask = dist <= 1
-    kp_nums = all_preds.shape[1]
-
-    # Define a keypoints distance
-    score_dists = np.zeros((all_preds.shape[0], kp_nums))
-    keypoint_scores = keypoint_scores.squeeze()
-    if keypoint_scores.ndim == 1:
-        keypoint_scores = np.expand_dims(keypoint_scores, 0)
-    if pred_scores.ndim == 1:
-        pred_scores = np.expand_dims(pred_scores, 1)
-    # The predicted scores are repeated up to do broadcast
-    pred_scores = np.tile(pred_scores, (1, all_preds.shape[0])).transpose((1, 0))
-
-    score_dists[mask] = np.tanh(pred_scores[mask] / delta1) * np.tanh(
-        keypoint_scores[mask] / delta1
-    )
-
-    point_dist = np.exp((-1) * dist / delta2)
-    final_dist = np.sum(score_dists, axis=1) + mu * np.sum(point_dist, axis=1)
-
-    return final_dist
-
-
-def pose_merge_fast(ref_pose, cluster_preds, cluster_scores, ref_dist):
-    # Score-weighted pose merging
-    dist = np.sqrt(np.sum(np.power(ref_pose[np.newaxis, :] - cluster_preds, 2), axis=2))
-
-    kp_num = ref_pose.shape[0]
-    ref_dist = min(ref_dist, 15)
+    i: int,
+    all_preds: np.ndarray,
+    keypoint_scores: np.ndarray,
+    ref_dist: float,
+    dist: np.ndarray | None = None,
+) -> np.ndarray:
+    if dist is None:
+        dist = np.linalg.norm(all_preds[i : i + 1] - all_preds, axis=2)
 
     mask = dist <= ref_dist
+    scores = np.atleast_2d(np.squeeze(keypoint_scores))
+    pred_scores = scores[i : i + 1]  # (1, V) broadcasts over (N, V)
 
-    if cluster_preds.ndim == 2:
-        cluster_preds = np.expand_dims(cluster_preds, 0)
-        cluster_scores = np.expand_dims(cluster_scores, 0)
-    if mask.ndim == 1:
-        mask = np.expand_dims(mask, 0)
-
-    # Weighted Merge
-    masked_scores = cluster_scores * np.expand_dims(mask, 2)
-    normed_scores = masked_scores / np.sum(masked_scores, axis=0)
-
-    final_pose = np.multiply(cluster_preds, np.tile(normed_scores, (1, 1, 2))).sum(
-        axis=0
+    score_dists = np.where(
+        mask,
+        np.tanh(pred_scores / delta1) * np.tanh(scores / delta1),
+        0.0,
     )
-    final_score = np.multiply(masked_scores, normed_scores).sum(axis=0)
+    point_dist = np.exp(-dist / delta2)
+    return np.sum(score_dists, axis=1) + mu * np.sum(point_dist, axis=1)
+
+
+def pose_merge_fast(
+    ref_pose: np.ndarray,
+    cluster_preds: np.ndarray,
+    cluster_scores: np.ndarray,
+    ref_dist: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    if cluster_preds.ndim == 2:
+        cluster_preds = cluster_preds[np.newaxis, ...]
+        cluster_scores = cluster_scores[np.newaxis, ...]
+
+    dist = np.linalg.norm(ref_pose[np.newaxis, ...] - cluster_preds, axis=2)
+    clamped_ref = min(ref_dist, 15.0)
+    mask = dist <= clamped_ref
+
+    masked_scores = cluster_scores * mask[..., np.newaxis]
+    score_sum = np.sum(masked_scores, axis=0, keepdims=True)
+    normed_scores = np.divide(
+        masked_scores,
+        score_sum,
+        out=np.zeros_like(masked_scores),
+        where=score_sum > 0,
+    )
+
+    final_pose = np.sum(cluster_preds * normed_scores, axis=0)
+    final_score = np.sum(masked_scores * normed_scores, axis=0)
     return final_pose, final_score
 
 
-def pck_match(pick_pred, all_preds, ref_dist):
-    # Counts number of matching keypoints
-    # Keypoints are classified as such if the distance between them is lower than ref_dist
-    dist = np.sqrt(np.sum(np.power(pick_pred[np.newaxis, :] - all_preds, 2), axis=2))
-    ref_dist = min(ref_dist, 7)
-    num_match_keypoints = np.sum(dist / ref_dist <= 1, axis=1)
-
-    return num_match_keypoints
+def pck_match(
+    pick_pred: np.ndarray,
+    all_preds: np.ndarray,
+    ref_dist: float,
+    dist: np.ndarray | None = None,
+) -> np.ndarray:
+    if dist is None:
+        dist = np.linalg.norm(pick_pred[np.newaxis, ...] - all_preds, axis=2)
+    clamped_ref = min(ref_dist, 7.0)
+    return np.sum(dist <= clamped_ref, axis=1)
 
 
 def pose_nms_body(
-        bboxes: np.ndarray,
-        bbox_scores: np.ndarray,
-        bbox_ids: np.ndarray,
-        pose_preds: np.ndarray,
-        pose_scores,
-        areaThres=0,
+    bboxes: np.ndarray,
+    bbox_scores: np.ndarray,
+    bbox_ids: np.ndarray | list,
+    pose_preds: np.ndarray,
+    pose_scores: np.ndarray,
+    areaThres: float = 0.0,
 ):
+    """Parametric Pose NMS algorithm.
+
+    bboxes:      (N, 4)
+    bbox_scores: (N, 1)
+    pose_preds:  (N, V, 2)
+    pose_scores: (N, V)
     """
-    Parametric Pose NMS algorithm
-    bboxes:         bbox locations list (n, 4)
-    bbox_scores:    bbox scores list (n, 1)
-    bbox_ids:       bbox tracking ids list (n, 1)
-    pose_preds:     pose locations list (n, kp_num, 2)
-    pose_scores:    pose scores list    (n, kp_num, 1)
-    """
-    # global ori_pose_preds, ori_pose_scores, ref_dists
-    bbox_ids = np.arange(pose_preds.shape[0], like=bbox_scores)
-    pose_scores[pose_scores == 0] = 1e-5
-    kp_nums = pose_preds.shape[1]
-    (
-        res_bboxes,
-        res_bbox_scores,
-        res_bbox_ids,
-        res_pose_preds,
-        res_pose_scores,
-        res_pick_ids,
-    ) = ([], [], [], [], [], [])
+    n_samples = bboxes.shape[0]
+    if n_samples == 0:
+        return [], [], [], [], []
 
-    ori_bboxes = bboxes.copy()
-    ori_bbox_scores = bbox_scores.copy()
-    ori_bbox_ids = bbox_ids.copy()
-    ori_pose_preds = pose_preds.copy()
-    ori_pose_scores = pose_scores.copy()[..., np.newaxis]
+    ori_pose_scores_2d = np.where(pose_scores == 0, 1e-5, pose_scores)
+    ori_pose_scores_3d = ori_pose_scores_2d[..., np.newaxis]
 
-    xmin = bboxes[:, 0]
-    ymin = bboxes[:, 1]
-    xmax = bboxes[:, 2]
-    ymax = bboxes[:, 3]
-
-    # Calculate keypoint width based on percentage of max between width and height
-    # Used for the B(k_j^n) calculation
-    widths = xmax - xmin
-    heights = ymax - ymin
+    widths = bboxes[:, 2] - bboxes[:, 0]
+    heights = bboxes[:, 3] - bboxes[:, 1]
     ref_dists = alpha * np.maximum(widths, heights)
 
-    nsamples = bboxes.shape[0]
-    human_scores = pose_scores.mean(axis=1)
+    human_scores = ori_pose_scores_2d.mean(axis=1)
+    active_ids = np.arange(n_samples, dtype=np.intp)
 
-    human_ids = np.arange(nsamples)
-    mask = np.ones(len(human_ids)).astype(bool)
+    pick: list[int] = []
+    merge_ids: list[np.ndarray] = []
 
-    # Do pPose-NMS
-    pick = []
-    merge_ids = []
-    while mask.any():
-        tensor_mask = mask == True
-        # Pick the one with highest score
-        pick_id = np.argmax(human_scores[tensor_mask])
-        pick.append(human_ids[mask][pick_id])
+    while active_ids.size > 0:
+        cur_scores = human_scores[active_ids]
+        pick_local = int(np.argmax(cur_scores))
+        pick_global = int(active_ids[pick_local])
+        pick.append(pick_global)
 
-        # Get numbers of match keypoints by calling PCK_match
-        ref_dist = ref_dists[human_ids[mask][pick_id]]
-        simi = get_parametric_distance(
-            pick_id, pose_preds[tensor_mask], pose_scores[tensor_mask], ref_dist
-        )
+        cur_preds = pose_preds[active_ids]
+        cur_kp_scores = ori_pose_scores_2d[active_ids]
+        ref_dist = float(ref_dists[pick_global])
 
-        # Number of keypoints that
-        num_match_keypoints = pck_match(
-            pose_preds[tensor_mask][pick_id], pose_preds[tensor_mask], ref_dist
-        )
+        # Compute pairwise keypoint distance once for both parametric distance and PCK match
+        dist = np.linalg.norm(cur_preds[pick_local : pick_local + 1] - cur_preds, axis=2)
+        simi = get_parametric_distance(pick_local, cur_preds, cur_kp_scores, ref_dist, dist=dist)
+        num_match_keypoints = pck_match(cur_preds[pick_local], cur_preds, ref_dist, dist=dist)
 
-        # Delete humans who have more than matchThreds keypoints overlap and high similarity
-        delete_ids = np.arange(human_scores[tensor_mask].shape[0])[
-            ((simi > gamma) | (num_match_keypoints >= matchThreds))
-        ]
+        delete_mask = (simi > gamma) | (num_match_keypoints >= matchThreds)
+        delete_mask[pick_local] = True
 
-        if delete_ids.shape[0] == 0:
-            delete_ids = pick_id
+        merge_ids.append(active_ids[delete_mask])
+        active_ids = active_ids[~delete_mask]
 
-        merge_ids.append(human_ids[mask][delete_ids])
-        newmask = mask[mask]
-        newmask[delete_ids] = False
-        mask[mask] = newmask
+    res_bboxes = []
+    res_bbox_scores = []
+    res_pose_preds = []
+    res_pose_scores = []
+    res_pick_ids = []
 
-    assert len(merge_ids) == len(pick)
-    preds_pick = ori_pose_preds[pick]
-    scores_pick = ori_pose_scores[pick]
-    bbox_scores_pick = ori_bbox_scores[pick]
-    bboxes_pick = ori_bboxes[pick]
-    bbox_ids_pick = ori_bbox_ids[pick]
-    # final_result = pool.map(filter_result, zip(scores_pick, merge_ids, preds_pick, pick, bbox_scores_pick))
-    # final_result = [item for item in final_result if item is not None]
-
-    for j in range(len(pick)):
-        ids = np.arange(kp_nums)
-        max_score = np.max(scores_pick[j, ids, 0])
-
-        if max_score < scoreThreds:
+    for j, pick_global in enumerate(pick):
+        if float(np.max(ori_pose_scores_2d[pick_global])) < scoreThreds:
             continue
 
-        # Merge poses
         merge_id = merge_ids[j]
-        merge_pose, merge_score = pose_merge_fast(preds_pick[j], ori_pose_preds[merge_id], ori_pose_scores[merge_id],
-                                                  ref_dists[pick[j]])
+        if merge_id.size == 1:
+            merge_pose = pose_preds[pick_global]
+            merge_score = ori_pose_scores_3d[pick_global]
+        else:
+            merge_pose, merge_score = pose_merge_fast(
+                pose_preds[pick_global],
+                pose_preds[merge_id],
+                ori_pose_scores_3d[merge_id],
+                float(ref_dists[pick_global]),
+            )
 
-        max_score = np.max(merge_score[ids])
-        if max_score < scoreThreds:
+        if float(np.max(merge_score)) < scoreThreds:
             continue
 
-        xmax = max(merge_pose[:, 0])
-        xmin = min(merge_pose[:, 0])
-        ymax = max(merge_pose[:, 1])
-        ymin = min(merge_pose[:, 1])
-        bbox = bboxes_pick[j]
-        bbox_score = bbox_scores_pick[j]
+        if areaThres > 0:
+            xmax = float(merge_pose[:, 0].max())
+            xmin = float(merge_pose[:, 0].min())
+            ymax = float(merge_pose[:, 1].max())
+            ymin = float(merge_pose[:, 1].min())
+            if 2.25 * (xmax - xmin) * (ymax - ymin) < areaThres:
+                continue
 
-        if 1.5 ** 2 * (xmax - xmin) * (ymax - ymin) < areaThres:
-            continue
-
-        res_bboxes.append(bbox)
-        res_bbox_scores.append(bbox_score)
+        res_bboxes.append(bboxes[pick_global])
+        res_bbox_scores.append(bbox_scores[pick_global])
         res_pose_preds.append(merge_pose)
         res_pose_scores.append(merge_score)
-        res_pick_ids.append(pick[j])
+        res_pick_ids.append(pick_global)
 
     return res_bboxes, res_bbox_scores, res_pose_preds, res_pose_scores, res_pick_ids
 
 
-def single_frame_nms(frame: FrameData):
-    # boxes, boxConf, poseXY, poseConf
-    if len(frame.bodies) == 0:
+def single_frame_nms(frame: FrameData) -> None:
+    if not frame.bodies:
         return
-    boxes = np.stack([x.box for x in frame.bodies], 0)
-    boxConfs = np.stack([x.boxConf for x in frame.bodies], 0)
-    poseXYs = np.stack([x.poseXY for x in frame.bodies], 0)
-    poseConfs = np.stack([x.poseConf for x in frame.bodies], 0).squeeze(2)
+    if any(b.box is None or b.boxConf is None for b in frame.bodies):
+        return
 
-    new_boxes, new_boxConfs, new_poseXYs, new_poseConfs, _ = pose_nms_body(
-        boxes, boxConfs, [], poseXYs, poseConfs, 0
+    boxes = np.stack([x.box for x in frame.bodies], axis=0)
+    box_confs = np.stack([x.boxConf for x in frame.bodies], axis=0)
+    pose_xys = np.stack([x.poseXY for x in frame.bodies], axis=0)
+    pose_confs = np.stack([x.poseConf for x in frame.bodies], axis=0).reshape(len(frame.bodies), -1)
+
+    new_boxes, new_box_confs, new_pose_xys, new_pose_confs, pick_ids = pose_nms_body(
+        boxes, box_confs, [], pose_xys, pose_confs, 0.0
     )
 
-    new_bodies = [
-        Body(new_poseXYs[i], new_poseConfs[i], new_boxes[i], new_boxConfs[i])
+    frame.bodies = [
+        Body(
+            poseXY=new_pose_xys[i],
+            poseConf=new_pose_confs[i],
+            box=new_boxes[i],
+            boxConf=new_box_confs[i],
+            poseXYZ=frame.bodies[pick_ids[i]].poseXYZ,
+            tid=frame.bodies[pick_ids[i]].tid,
+        )
         for i in range(len(new_boxes))
     ]
-    frame.bodies = new_bodies
 
 
-def nms(data: SkeletonData):
+def nms(data: SkeletonData) -> None:
     for frame in data.frames:
         single_frame_nms(frame)
 
-
-# Concurrent nms, which is slower than loop version
-def concurrent_nms(data: SkeletonData, ap: bool):
-    with concurrent.futures.ThreadPoolExecutor() as executor:
-        # Use executor to run single_frame_nms for each frame concurrently
-        futures = [executor.submit(single_frame_nms, frame) for frame in data.frames]
-        # Wait for all futures to complete
-        concurrent.futures.wait(futures)
-
-
-def test_nms(skeleton_file):
-    data = SkeletonData.load(skeleton_file)
-    st = time.time()
-    nms(data)
-    et = time.time()
-    print(et - st)

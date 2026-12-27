@@ -23,8 +23,8 @@ bones_map = {
 
 angles_map = {
     "coco17": (coco.angles, coco.angles_to_zero),
-    "ntu": (ntu.angles, coco.angles_to_zero),
-    "ntu_coco": (ntu_coco.angles, coco.angles_to_zero),
+    "ntu": (ntu.angles, ntu.angles_to_zero),
+    "ntu_coco": (ntu_coco.angles, ntu_coco.angles_to_zero),
 }
 
 center_pos_map = {
