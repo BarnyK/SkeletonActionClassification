@@ -18,7 +18,48 @@ from shared.helpers import folder_check
 from shared.structs import SkeletonData
 
 
+def _can_use_packed_fast_path(cfg: PreprocessConfig) -> bool:
+    return (
+        cfg.alphapose_skeletons
+        and not cfg.use_size_selection
+        and not cfg.use_confidence_selection
+        and not cfg.use_order_selection
+        and cfg.keypoint_fill_type in ("interpolation", "zero", "none")
+    )
+
+
 def preprocess_file(in_file: str, cfg: PreprocessConfig, return_raw_data: bool = False):
+    if not return_raw_data and _can_use_packed_fast_path(cfg):
+        from preprocessing.fast_ops import preprocess_packed_ap
+        from shared.packed import PackedSkeleton
+
+        packed = PackedSkeleton.load(in_file)
+        if packed.num_bodies == 0:
+            tqdm.write(f"Empty bodies in: {in_file}")
+            return None
+        mat, conf_mat = preprocess_packed_ap(
+            packed,
+            box_conf_threshold=cfg.box_conf_threshold,
+            box_conf_max_total=cfg.box_conf_max_total,
+            box_conf_max_frames=cfg.box_conf_max_frames,
+            max_pose_conf_threshold=cfg.max_pose_conf_threshold,
+            use_box_conf=cfg.use_box_conf,
+            use_max_pose_conf=cfg.use_max_pose_conf,
+            use_nms=cfg.use_nms,
+            use_tracking=cfg.use_tracking,
+            use_motion_selection=cfg.use_motion_selection,
+            max_body_count=cfg.max_body_count,
+            pose_tracking_threshold=cfg.pose_tracking_threshold,
+            pose_tracking_width_ratio=cfg.pose_tracking_width_ratio,
+            pose_tracking_height_ratio=cfg.pose_tracking_height_ratio,
+            keypoint_fill_type=cfg.keypoint_fill_type,
+            transform_to_combined=cfg.transform_to_combined,
+        )
+        if mat is None or conf_mat is None:
+            tqdm.write(f"Empty bodies in: {in_file}")
+            return None
+        return packed.dataset_info, mat, conf_mat, packed.skeleton_type, packed.original_image_shape
+
     if cfg.alphapose_skeletons:
         data = SkeletonData.load(in_file)
         data = preprocess_data_ap(data, cfg)

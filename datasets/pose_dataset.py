@@ -156,6 +156,16 @@ class PoseDataset(Dataset):
         self.feature_list = feature_list
         self.flat_feature_list = flatten_list(feature_list)
         self.is_branched = isinstance(self.feature_list[0], list)
+        self._use_fused_4branch = (
+            self.is_branched
+            and self.feature_list
+            == [
+                ["joints", "joints_relative"],
+                ["joint_motion", "joint_accel"],
+                ["bones", "bone_motion"],
+                ["bones", "bone_accel"],
+            ]
+        )
 
         self.required_transforms = solve_feature_transform_requirements(self.feature_list)
         self.transforms: dict[str, PoseTransform] = {
@@ -189,16 +199,22 @@ class PoseDataset(Dataset):
         if isinstance(features, list):
             features = np.stack(features)
 
-        feature_dictionary = {"joints": features}
-        for feat in self.required_transforms:
-            self.transforms[feat](feature_dictionary)
+        out = None
+        if self._use_fused_4branch and features.ndim == 4:
+            from preprocessing.fast_ops import fused_tpgcn_4branch
+            out = fused_tpgcn_4branch(features, self.skeleton_type, self.symmetry, self.copy_pad)
 
-        if self.is_branched:
-            out = transform_to_tpgcn_input(feature_dictionary, self.feature_list, self.symmetry, self.copy_pad)
-        elif isinstance(self.feature_list[0], str):
-            out = transform_to_stgcn_input(feature_dictionary, self.feature_list)
-        else:
-            raise ValueError(f"Unsupported feature_list element type: {type(self.feature_list[0]).__name__}")
+        if out is None:
+            feature_dictionary = {"joints": features}
+            for feat in self.required_transforms:
+                self.transforms[feat](feature_dictionary)
+
+            if self.is_branched:
+                out = transform_to_tpgcn_input(feature_dictionary, self.feature_list, self.symmetry, self.copy_pad)
+            elif isinstance(self.feature_list[0], str):
+                out = transform_to_stgcn_input(feature_dictionary, self.feature_list)
+            else:
+                raise ValueError(f"Unsupported feature_list element type: {type(self.feature_list[0]).__name__}")
 
         tensor = torch.from_numpy(out)
         if tensor.dtype != torch.float32:
