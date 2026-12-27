@@ -1,174 +1,227 @@
 from __future__ import annotations
 
 import pickle
-from typing import Union
+from typing import Optional, Union
 
 import numpy as np
 import torch
 from torch.utils.data import Dataset
 
 from datasets.sampler import Sampler
-from datasets.transform_wrappers import TransformsDict, PoseTransform, TransformsList
+from datasets.transform_wrappers import PoseTransform, TransformsDict
 from preprocessing.normalizations import no_norm
 from shared.helpers import flatten_list
 
 
-def solve_feature_transform_requirements(feature_list: Union[list[str], list[list[str]]]):
-    """
-    Given a list of features it returns the ordered list of required feature transformations
-    """
-    required_transforms = set()
-    queue = flatten_list(feature_list)[:]
-    while queue:
-        feature_name = queue.pop(0)
-        required_transforms.add(feature_name)
-        transform = TransformsDict[feature_name]
-        required = transform.requires
-        for req in required:
-            if req.name not in required_transforms:
-                queue.append(req.name)
-            required_transforms.add(req.name)
-    required_transforms = sorted(required_transforms, key=lambda x: TransformsList.index(TransformsDict[x]))
-    return required_transforms
+def solve_feature_transform_requirements(feature_list: Union[list[str], list[list[str]]]) -> list[str]:
+    """Return topologically ordered list of required feature transformation names."""
+    flat = flatten_list(feature_list)
+    for feat in flat:
+        if feat not in TransformsDict:
+            raise ValueError(f"Unsupported feature: {feat!r}")
+
+    visited: set[str] = set()
+    order: list[str] = []
+
+    def dfs(name: str) -> None:
+        if name in visited:
+            return
+        visited.add(name)
+        for req in TransformsDict[name].requires:
+            dfs(req.name)
+        order.append(name)
+
+    for feat in flat:
+        dfs(feat)
+    return order
 
 
-def transform_to_stgcn_input(feature_dictionary: dict, feature_list: list):
-    features = [feature_dictionary[k] for k in feature_list]
-    features = np.concatenate(features, axis=-1)
-    # Pad empty dimension
-    if features.ndim == 4:
-        M, T, V, C = features.shape
-        if M == 1:
-            padded = np.zeros((2, T, V, C), dtype=np.float32)
-            padded[0, ...] = features
-            features = padded
-    elif features.ndim > 4:
-        *R, M, T, V, C = features.shape
-        if M == 1:
-            padded = np.zeros((*R, 2, T, V, C), dtype=np.float32)
-            padded[..., 0, np.newaxis, :, :, :] = features
-            features = padded
-    return features
+def transform_to_stgcn_input(feature_dictionary: dict[str, np.ndarray], feature_list: list[str]) -> np.ndarray:
+    features = (
+        feature_dictionary[feature_list[0]]
+        if len(feature_list) == 1
+        else np.concatenate([feature_dictionary[k] for k in feature_list], axis=-1)
+    )
+    m = features.shape[-4]
+    if m == 1:
+        *lead, _, t, v, c = features.shape
+        padded = np.zeros((*lead, 2, t, v, c), dtype=np.float32)
+        padded[..., 0, :, :, :] = features[..., 0, :, :, :]
+        return padded
+    if m > 2:
+        return np.ascontiguousarray(features[..., :2, :, :, :], dtype=np.float32)
+    return np.ascontiguousarray(features, dtype=np.float32)
 
 
-def transform_to_tpgcn_input(feature_dictionary: dict, feature_list: list, symmetry: bool, copy_pad: bool):
-    og_features = feature_dictionary['joints']
-    if og_features.ndim == 4:
-        return create_tpgcn_branches(feature_dictionary, feature_list, og_features, symmetry, copy_pad)
-    else:
-        # Sampling creates new dimension
-        out_data = []
-        for s in range(og_features.shape[0]):
-            new_features = create_tpgcn_branches(feature_dictionary, feature_list, og_features, symmetry, copy_pad, s)
-            out_data.append(new_features)
-        features = np.stack(out_data)
-        return features
+def transform_to_tpgcn_input(
+    feature_dictionary: dict[str, np.ndarray],
+    feature_list: list[list[str]],
+    symmetry: bool,
+    copy_pad: bool,
+) -> np.ndarray:
+    """Vectorized 2P-GCN branch assembly for both 4D (M, T, V, C) and 5D (S, M, T, V, C) inputs."""
+    og_features = feature_dictionary["joints"]
+    has_clips = og_features.ndim == 5
+    *lead, m_in, t, v, _ = og_features.shape
 
+    branch_channels = [sum(feature_dictionary[k].shape[-1] for k in branch) for branch in feature_list]
+    if len(set(branch_channels)) != 1:
+        raise ValueError(f"All 2P-GCN branches must have equal channel counts, got {branch_channels}")
+    c_total = branch_channels[0]
+    n_branches = len(feature_list)
+    m_out = 2 if symmetry else 1
 
-def create_tpgcn_branches(feature_dictionary: dict, feature_list: list, og_features,
-                          symmetry: bool, copy_pad: bool, s: int = None):
-    # Number of branches
-    B = len(feature_list)
-    # Number of channels in branch
-    C = sum([feature_dictionary[k].shape[-1] for k in feature_list[0]])
-    *_, T, V, _ = og_features.shape
-    M = 2 if symmetry else 1
-    new_features = np.zeros((B, C, T, V * 2, M), dtype=np.float32)
+    out_shape = (*lead, n_branches, c_total, t, v * 2, m_out)
+    new_features = np.zeros(out_shape, dtype=np.float32)
+
     for bi, branch in enumerate(feature_list):
-        if s is not None:
-            branch_features = [feature_dictionary[k][s] for k in branch]
-        else:
-            branch_features = [feature_dictionary[k] for k in branch]
-        branch_features = np.concatenate(branch_features, axis=-1)
-        branch_features = branch_features.transpose(3, 1, 2, 0)  # C, T, V, M
-        if branch_features.shape[-1] == 1:
-            if copy_pad:
-                branch_features = np.concatenate([branch_features, branch_features], -1)
+        c_offset = 0
+        for feat_name in branch:
+            arr = feature_dictionary[feat_name]
+            c_feat = arr.shape[-1]
+            # Move channels before (T, V): (..., M, T, V, C) -> (..., C, T, V, M)
+            if has_clips:
+                # (S, M, T, V, C) -> (S, C, T, V, M)
+                arr_t = np.transpose(arr, (0, 4, 2, 3, 1))
+                p0 = arr_t[..., 0]
+                p1 = arr_t[..., 1] if m_in >= 2 else (p0 if copy_pad else None)
+                new_features[:, bi, c_offset : c_offset + c_feat, :, :v, 0] = p0
+                if p1 is not None:
+                    new_features[:, bi, c_offset : c_offset + c_feat, :, v:, 0] = p1
+                if symmetry:
+                    new_features[:, bi, c_offset : c_offset + c_feat, :, v:, 1] = p0
+                    if p1 is not None:
+                        new_features[:, bi, c_offset : c_offset + c_feat, :, :v, 1] = p1
             else:
-                # Zero pad
-                padded = np.zeros((C, T, V, 2), dtype=np.float32)
-                padded[..., 0] = branch_features[..., 0]
-                branch_features = padded
-        new_features[bi, :, :, :V, 0] = branch_features[..., :, 0]
-        new_features[bi, :, :, V:, 0] = branch_features[..., :, 1]
-        if symmetry:
-            new_features[bi, :, :, V:, 1] = branch_features[..., :, 0]
-            new_features[bi, :, :, :V, 1] = branch_features[..., :, 1]
+                # (M, T, V, C) -> (C, T, V, M)
+                arr_t = np.transpose(arr, (3, 1, 2, 0))
+                p0 = arr_t[..., 0]
+                p1 = arr_t[..., 1] if m_in >= 2 else (p0 if copy_pad else None)
+                new_features[bi, c_offset : c_offset + c_feat, :, :v, 0] = p0
+                if p1 is not None:
+                    new_features[bi, c_offset : c_offset + c_feat, :, v:, 0] = p1
+                if symmetry:
+                    new_features[bi, c_offset : c_offset + c_feat, :, v:, 1] = p0
+                    if p1 is not None:
+                        new_features[bi, c_offset : c_offset + c_feat, :, :v, 1] = p1
+            c_offset += c_feat
+
     return new_features
 
 
+def create_tpgcn_branches(
+    feature_dictionary: dict[str, np.ndarray],
+    feature_list: list[list[str]],
+    og_features: np.ndarray,
+    symmetry: bool,
+    copy_pad: bool,
+    s: Optional[int] = None,
+) -> np.ndarray:
+    """Backward-compatible wrapper for assembling 2P-GCN branches."""
+    if s is not None:
+        sliced = {k: v[s] for k, v in feature_dictionary.items()}
+        return transform_to_tpgcn_input(sliced, feature_list, symmetry, copy_pad)
+    return transform_to_tpgcn_input(feature_dictionary, feature_list, symmetry, copy_pad)
+
+
 class PoseDataset(Dataset):
-    def __init__(self, data_file: str, feature_list: Union[list[str], list[list[str]]],
-                 sampler: Sampler, augments: list = (), symmetry: bool = False, norm_func=no_norm,
-                 return_info: bool = False, copy_pad: bool = False):
+    def __init__(
+        self,
+        data_file: str,
+        feature_list: Union[list[str], list[list[str]]],
+        sampler: Sampler,
+        augments: list = (),
+        symmetry: bool = False,
+        norm_func=no_norm,
+        return_info: bool = False,
+        copy_pad: bool = False,
+        label_translation: Optional[dict[int, int]] = None,
+    ):
+        if not feature_list:
+            raise ValueError("feature_list cannot be empty")
         with open(data_file, "rb") as f:
             data = pickle.load(f)
-        # Data should be a dict with keys "labels", "points", "confidences", "image_shape"
-        self.labels = data['action']
-        self.points = data['poseXY']
-        self.dataset_info = data['dataset_info']
 
-        self.confidences = data['poseConf']
-        self.image_shape = data.get("im_shape", (1920, 1080))
+        self.labels = data["action"]
+        self.points = data["poseXY"]
+        self.dataset_info = data["dataset_info"]
         self.skeleton_type = data.get("skeleton_type", "coco17")
 
-        self.sampler = sampler
-        self.augments = augments
+        if len(self.labels) != len(self.points):
+            raise ValueError(f"Mismatched labels ({len(self.labels)}) and points ({len(self.points)})")
 
-        self.symmetry = symmetry  # Symmetry processing for 2P-gcn
+        self.sampler = sampler
+        self.augments = list(augments)
+        self.symmetry = symmetry
         self.feature_list = feature_list
         self.flat_feature_list = flatten_list(feature_list)
-
-        assert len(self.labels) == len(self.points)
-        self.transforms: dict[str, PoseTransform] = {k: v(self.skeleton_type) for k, v in TransformsDict.items()}
+        self.is_branched = isinstance(self.feature_list[0], list)
+        self._use_fused_4branch = (
+            self.is_branched
+            and self.feature_list
+            == [
+                ["joints", "joints_relative"],
+                ["joint_motion", "joint_accel"],
+                ["bones", "bone_motion"],
+                ["bones", "bone_accel"],
+            ]
+        )
 
         self.required_transforms = solve_feature_transform_requirements(self.feature_list)
+        self.transforms: dict[str, PoseTransform] = {
+            name: TransformsDict[name](self.skeleton_type) for name in self.required_transforms
+        }
 
-        for feature in self.flat_feature_list:
-            if feature not in self.transforms.keys():
-                raise ValueError(f"feature {feature} is not supported")
+        if label_translation is not None:
+            self.label_translation = dict(label_translation)
+        else:
+            unique_labels = sorted(set(self.labels))
+            self.label_translation = {x: i for i, x in enumerate(unique_labels)}
 
-        unique_labels = list(sorted(set(self.labels)))
-        self.label_translation = {x: i for i, x in enumerate(unique_labels)}
         self.norm_func = norm_func
         self.return_info = return_info
         self.copy_pad = copy_pad
 
-    def num_classes(self):
+    def num_classes(self) -> int:
         return len(self.label_translation)
 
-    def __len__(self):
+    def __len__(self) -> int:
         return len(self.labels)
 
-    def __getitem__(self, idx):
+    def __getitem__(self, idx: int):
         label = self.labels[idx]
-        points = self.points[idx]
-        # Normalize
-        points = self.norm_func(points)
+        points = self.norm_func(self.points[idx])
 
-        # Augments
         for augment in self.augments:
             points = augment(points)
 
-        # Sample
         features = self.sampler(points)
         if isinstance(features, list):
             features = np.stack(features)
 
-        # Calculate features
-        feature_dictionary = {"joints": features}
-        for feat in self.required_transforms:
-            self.transforms[feat](feature_dictionary)
+        out = None
+        if self._use_fused_4branch and features.ndim == 4:
+            from preprocessing.fast_ops import fused_tpgcn_4branch
+            out = fused_tpgcn_4branch(features, self.skeleton_type, self.symmetry, self.copy_pad)
 
-        # Combine features
-        if isinstance(self.feature_list[0], str):
-            features = transform_to_stgcn_input(feature_dictionary, self.feature_list)
+        if out is None:
+            feature_dictionary = {"joints": features}
+            for feat in self.required_transforms:
+                self.transforms[feat](feature_dictionary)
 
-        if isinstance(self.feature_list[0], list):
-            features = transform_to_tpgcn_input(feature_dictionary, self.feature_list, self.symmetry, self.copy_pad)
+            if self.is_branched:
+                out = transform_to_tpgcn_input(feature_dictionary, self.feature_list, self.symmetry, self.copy_pad)
+            elif isinstance(self.feature_list[0], str):
+                out = transform_to_stgcn_input(feature_dictionary, self.feature_list)
+            else:
+                raise ValueError(f"Unsupported feature_list element type: {type(self.feature_list[0]).__name__}")
 
-        features = torch.from_numpy(features).float()
+        tensor = torch.from_numpy(out)
+        if tensor.dtype != torch.float32:
+            tensor = tensor.float()
+
+        mapped_label = self.label_translation[label]
         if self.return_info:
-            return features, self.label_translation[label], label, idx, self.dataset_info[idx]
-        else:
-            return features, self.label_translation[label], label
+            return tensor, mapped_label, label, idx, self.dataset_info[idx]
+        return tensor, mapped_label, label
+

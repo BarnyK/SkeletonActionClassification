@@ -5,7 +5,7 @@ from typing import Union
 import cv2
 import numpy as np
 
-from pose_estimation import every_nth_frame
+from shared.video import every_nth_frame
 from shared.read_skeleton import read_skeleton
 from shared.skeletons import drawn_limbs_map, draw_preparation_func_map
 from shared.structs import SkeletonData, FrameData
@@ -58,23 +58,29 @@ def visualize(skeleton_data: SkeletonData, video_file: str, wait_key: int = 0, w
         video_file = skeleton_data.video_file
 
     video_stream = cv2.VideoCapture(video_file)
+    if not video_stream.isOpened():
+        raise RuntimeError(f"Failed to open video file: {video_file!r}")
     frame_size = (
         int(video_stream.get(cv2.CAP_PROP_FRAME_WIDTH)),
         int(video_stream.get(cv2.CAP_PROP_FRAME_HEIGHT)),
     )
     fps = video_stream.get(cv2.CAP_PROP_FPS)
+    if not fps or fps <= 0:
+        fps = 24.0
 
     if skip_frames:
         wrapped_stream = every_nth_frame(video_stream, skeleton_data.frame_interval)
         interval = 1
+        out_fps = fps / max(1, skeleton_data.frame_interval)
     else:
         wrapped_stream = every_nth_frame(video_stream, 1)
         interval = skeleton_data.frame_interval
+        out_fps = fps
 
     out_stream = None
     if save_file:
         fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-        out_stream = cv2.VideoWriter(save_file, fourcc, 24, frame_size)
+        out_stream = cv2.VideoWriter(save_file, fourcc, out_fps, frame_size)
         out_stream.set(cv2.VIDEOWRITER_PROP_QUALITY, 1)
 
     i = -1
@@ -285,15 +291,19 @@ class Visualizer:
 
     def visualize(self):
         video_stream = cv2.VideoCapture(self.video_file)
+        if not video_stream.isOpened():
+            raise RuntimeError(f"Failed to open video file: {self.video_file!r}")
         fps = video_stream.get(cv2.CAP_PROP_FPS)
+        if not fps or fps <= 0:
+            fps = 24.0
         if self.skip_frames:
             wrapped_stream = every_nth_frame(video_stream, self.frame_interval)
             interval = 1
-            fps = fps / self.frame_interval
+            fps = fps / max(1, self.frame_interval)
         else:
             wrapped_stream = every_nth_frame(video_stream, 1)
             interval = self.frame_interval
-        wait_key_value = int(1000 / fps)
+        wait_key_value = max(1, int(1000 / fps))
 
         frame_size = (
             int(video_stream.get(cv2.CAP_PROP_FRAME_WIDTH)),
@@ -306,11 +316,18 @@ class Visualizer:
             out_stream = cv2.VideoWriter(self.save_file, fourcc, fps, frame_size)
             out_stream.set(cv2.VIDEOWRITER_PROP_QUALITY, 1)
 
+        def _emit(frame_img):
+            if self.save_file:
+                out_stream.write(frame_img)
+            else:
+                cv2.imshow(window_name, frame_img)
+                cv2.waitKey(wait_key_value)
+
         i = -1
         window_name = "visualization"
         while not self.stopped:
             i += 1
-            (grabbed, frame) = next(wrapped_stream)
+            grabbed, frame = next(wrapped_stream, (False, None))
             if not grabbed:
                 break
             if self.draw_frame_number:
@@ -318,29 +335,14 @@ class Visualizer:
                 draw_text_with_outline(frame, point, str(i), 1)
 
             if not self.skip_frames and i % interval != 0:
-                if self.save_file:
-                    out_stream.write(frame)
-                    continue
-                cv2.imshow(window_name, frame)
-                cv2.waitKey(wait_key_value)
+                _emit(frame)
+                continue
 
             frame_data: FrameData = self._get()
-            if frame_data is None:
-                if self.save_file:
-                    out_stream.write(frame)
-                    continue
-                cv2.imshow(window_name, frame)
-                cv2.waitKey(wait_key_value)
-                continue
-
-            draw_frame_data(frame, frame_data, self.limb_pairs, self.prep_keypoints, True, False, False, True)
-
-            if self.save_file:
-                out_stream.write(frame)
-                continue
-            cv2.imshow(window_name, frame)
-            cv2.waitKey(wait_key_value)
-        if self.save_file:
+            if frame_data is not None:
+                draw_frame_data(frame, frame_data, self.limb_pairs, self.prep_keypoints, True, False, False, True)
+            _emit(frame)
+        if self.save_file and out_stream is not None:
             out_stream.release()
         video_stream.release()
         if not self.save_file:

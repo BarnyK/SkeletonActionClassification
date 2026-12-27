@@ -4,3 +4,4 @@ __pycache__/
 .vscode/
 *.pth
 *.weights
+preprocessing/_fast_kernels.so

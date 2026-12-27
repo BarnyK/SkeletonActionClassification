@@ -26,18 +26,24 @@ center = 1
 
 parts = [
     np.array([2, 3, 4]),  # Left arm
-    np.array([5, 5, 7]),  # right arm,
-    np.array([9, 10, 11]),  # left leg
-    np.array([12, 13, 14]),  # right leg
+    np.array([5, 6, 7]),  # Right arm
+    np.array([9, 10, 11]),  # Left leg
+    np.array([12, 13, 14]),  # Right leg
     np.array([0, 1, 8]),  # Torso
 ]
+
+_COCO_SRC_IDX = np.array([5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16], dtype=np.intp)
+_COCO_DST_IDX = np.array([5, 2, 6, 3, 7, 4, 12, 9, 13, 10, 14, 11], dtype=np.intp)
+
+_NTU_SRC_IDX = np.array([0, 3, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 17, 18, 20], dtype=np.intp)
+_NTU_DST_IDX = np.array([8, 0, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 1], dtype=np.intp)
 
 
 def prepare_draw_keypoints(points: np.ndarray) -> np.ndarray:
     return points
 
 
-def center_position_func(mat):
+def center_position_func(mat: np.ndarray) -> np.ndarray:
     return mat[..., center, :]
 
 
@@ -56,29 +62,21 @@ def alignment_keypoint_value(mat: np.ndarray) -> np.ndarray:
 
 
 def from_coco(mat: np.ndarray) -> np.ndarray:
-    *R, V, C = mat.shape
-    new_mat = np.zeros((*R, 15, C))
-    direct_translations = {5: 5, 6: 2, 7: 6, 8: 3, 9: 7, 10: 4, 11: 12, 12: 9, 13: 13, 14: 10, 15: 14, 16: 11}
-    for src, dst in direct_translations.items():
-        new_mat[..., dst, :] = mat[..., src, :]
-    # spine parts
-    new_mat[..., 1, :] = (new_mat[..., 2, :] + new_mat[..., 5, :]) / 2
-    new_mat[..., 8, :] = (new_mat[..., 9, :] + new_mat[..., 12, :]) / 2
-    # Maybe calculate average of head points for point 0
-    new_mat[..., 0, :] = np.mean([mat[..., i, :] for i in range(0, 5)], axis=-2)
+    *R, _, C = mat.shape
+    new_mat = np.zeros((*R, 15, C), dtype=mat.dtype)
+    new_mat[..., _COCO_DST_IDX, :] = mat[..., _COCO_SRC_IDX, :]
+    # Spine midpoints
+    new_mat[..., 1, :] = (new_mat[..., 2, :] + new_mat[..., 5, :]) * 0.5
+    new_mat[..., 8, :] = (new_mat[..., 9, :] + new_mat[..., 12, :]) * 0.5
+    # Weighted head position
     new_mat[..., 0, :] = 0.2 * mat[..., 0, :] + 0.4 * mat[..., 3, :] + 0.4 * mat[..., 4, :]
     return new_mat
 
 
 def from_ntu(mat: np.ndarray) -> np.ndarray:
-    *R, V, C = mat.shape
-    new_mat = np.zeros((*R, 15, C))
-    direct_translations = {0: 8, 3: 0, 4: 2, 5: 3, 6: 4, 8: 5, 9: 6, 10: 7, 12: 9, 13: 10, 14: 11, 16: 12, 17: 13,
-                           18: 14, 20: 1}
-
-    for src, dst in direct_translations.items():
-        new_mat[..., dst, :] = mat[..., src, :]
-
+    *R, _, C = mat.shape
+    new_mat = np.zeros((*R, 15, C), dtype=mat.dtype)
+    new_mat[..., _NTU_DST_IDX, :] = mat[..., _NTU_SRC_IDX, :]
     return new_mat
 
 

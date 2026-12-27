@@ -1,5 +1,8 @@
+from __future__ import annotations
+
 import os
 from argparse import Namespace
+from typing import Optional
 
 import torch
 from tqdm import tqdm
@@ -8,43 +11,62 @@ from pose_estimation import DetectionLoader, init_detector, init_pose_model, rea
 from procedures.config import GeneralConfig
 from shared.dataset_info import DatasetInfo
 from shared.helpers import calculate_interval
-from shared.structs import SkeletonData, FrameData
+from shared.structs import FrameData, SkeletonData
 from shared.visualize_skeleton_file import visualize
 
 
-def single_file_pose(filename, cfg: GeneralConfig, save_video: str = None, save_skeleton: str = None):
-    assert os.path.isfile(filename)
+def single_file_pose(
+    filename: str,
+    cfg: GeneralConfig,
+    save_video: Optional[str] = None,
+    save_skeleton: Optional[str] = None,
+) -> SkeletonData:
+    if not os.path.isfile(filename):
+        raise FileNotFoundError(f"Video file not found: {filename!r}")
     pose_cfg = cfg.pose_config
 
     device = torch.device(cfg.device)
-    ap_cfg, det_cfg, opts = read_ap_configs(cfg.skeleton_type, device, pose_cfg.detector_cfg, pose_cfg.detector_weights,
-                                            pose_cfg.estimation_cfg, pose_cfg.estimation_weights)
+    ap_cfg, det_cfg, opts = read_ap_configs(
+        cfg.skeleton_type,
+        device,
+        pose_cfg.detector_cfg,
+        pose_cfg.detector_weights,
+        pose_cfg.estimation_cfg,
+        pose_cfg.estimation_weights,
+    )
 
     detector = init_detector(opts, det_cfg)
     detector.load_model()
-
     pose_model = init_pose_model(device, ap_cfg, ap_cfg.weights_file)
 
     frame_interval = calculate_interval(cfg.window_length, cfg.samples_per_window)
-
     det_loader = DetectionLoader(
-        filename, detector, ap_cfg, opts, "video",
-        pose_cfg.detector_batch_size, pose_cfg.detector_queue_size, frame_interval
+        filename,
+        detector,
+        ap_cfg,
+        opts,
+        "video",
+        pose_cfg.detector_batch_size,
+        pose_cfg.detector_queue_size,
+        frame_interval,
     )
-    det_loader.start()
-
-    pose_data_queue, _ = run_pose_worker(
+    det_threads = det_loader.start()
+    pose_data_queue, pose_thread = run_pose_worker(
         pose_model, det_loader, opts, pose_cfg.estimation_batch_size, pose_cfg.estimation_queue_size
     )
 
-    tq = tqdm(range(det_loader.datalen), dynamic_ncols=True, disable=False)
-    frames = []
-    for i in tq:
-        data = pose_data_queue.get()
-        if data is None:
-            break
-        frame_data = FrameData(i, len(data), data)
-        frames.append(frame_data)
+    frames: list[FrameData] = []
+    try:
+        for i in tqdm(range(det_loader.datalen), dynamic_ncols=True):
+            data = pose_data_queue.get()
+            if data is None:
+                break
+            frames.append(FrameData(i, len(data), data))
+    finally:
+        det_loader.terminate()
+        for t in (*det_threads, pose_thread):
+            if t is not None and t.is_alive():
+                t.join(timeout=5.0)
 
     data = SkeletonData(
         "estimated",
@@ -55,41 +77,39 @@ def single_file_pose(filename, cfg: GeneralConfig, save_video: str = None, save_
         frames,
         len(frames),
         det_loader.frameSize,
-        frame_interval
+        frame_interval,
     )
-    visualize(data, data.video_file, wait_key=1000 // 30,
-              draw_bbox=True, draw_confidences=False, draw_frame_number=False, skip_frames=True, save_file=save_video)
-    if save_skeleton is not None:
+    visualize(
+        data,
+        data.video_file,
+        wait_key=1000 // 30,
+        draw_bbox=True,
+        draw_confidences=False,
+        draw_frame_number=False,
+        skip_frames=True,
+        save_file=save_video or None,
+    )
+    if save_skeleton:
         data.save(save_skeleton)
-    # DEBUG
-    # skeleton_filters.remove_bodies_by_box_confidence(data, cfg.prep_config.box_conf_threshold)
-    # skeleton_filters.remove_by_max_possible_pose_confidence(data, cfg.prep_config.max_pose_conf_threshold)
-    # visualize(data, data.video_file, wait_key=1000 // 30,
-    #           draw_bbox=True, draw_confidences=False, draw_frame_number=False,
-    #           save_file=prepend_filename(save_file, "filtered_"))
-    # pose_track(data.frames,
-    #            threshold=cfg.prep_config.pose_tracking_threshold,
-    #            width_ratio=cfg.prep_config.pose_tracking_width_ratio,
-    #            height_ratio=cfg.prep_config.pose_tracking_height_ratio)
-    # visualize(data, data.video_file, wait_key=1000 // 30,
-    #           draw_bbox=False, draw_confidences=True, draw_frame_number=True,
-    #           save_file=prepend_filename(save_file, "tracked_"))
-    # keypoint_fill(data, "knn")
-    # visualize(data, data.video_file, wait_key=1000 // 30,
-    #           draw_bbox=False, draw_confidences=True, draw_frame_number=True,
-    #           save_file=prepend_filename(save_file, "filled_"))
+    return data
 
 
-def handle_pose_estimation(args: Namespace):
-    cfg = GeneralConfig.from_yaml_file(args.config)
+def handle_pose_estimation(args: Namespace) -> bool:
     if not os.path.isfile(args.video_file):
         print(f"{args.video_file} does not exist")
         return False
-    if args.save_video and not os.path.isdir(os.path.split(args.save_file)[0]):
-        print(f"Folder for {args.save_file} does not exist")
+    if args.save_video and not os.path.isdir(os.path.dirname(args.save_video) or "."):
+        print(f"Folder for {args.save_video} does not exist")
         return False
-    if args.save_skeleton and not os.path.isdir(os.path.split(args.save_file)[0]):
-        print(f"Folder for {args.save_file} does not exist")
+    if args.save_skeleton and not os.path.isdir(os.path.dirname(args.save_skeleton) or "."):
+        print(f"Folder for {args.save_skeleton} does not exist")
         return False
     cfg = GeneralConfig.from_yaml_file(args.config)
-    single_file_pose(args.video_file, cfg, args.save_video)
+    single_file_pose(
+        args.video_file,
+        cfg,
+        save_video=args.save_video or None,
+        save_skeleton=args.save_skeleton or None,
+    )
+    return True
+

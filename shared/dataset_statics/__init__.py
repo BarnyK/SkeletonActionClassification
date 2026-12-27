@@ -16,20 +16,19 @@ split_map = {
     "ut_whole_train": ut_splits.ut_whole_train,
     "ut_whole_test": ut_splits.ut_whole_test,
 }
-all_splits = [x for x in split_map.keys()]
+all_splits = tuple(split_map.keys())
 
 actions_maps = {
     "ntu": ntu_actions.ntu_actions,
     "ntu120": ntu_actions.all_actions,
     "ntu_mutual": ntu_actions.ntu_mutual,
     "ntu120_mutual": ntu_actions.mutual,
-    "ut": ut_actions.all_actions
+    "ut": ut_actions.all_actions,
 }
 
 
-def zero_adjust_map(mapping: dict):
-    keys = sorted(list(mapping.keys()))
-    return {keys.index(x): y for x, y in mapping.items()}
+def zero_adjust_map(mapping: dict) -> dict[int, str]:
+    return {i: mapping[k] for i, k in enumerate(sorted(mapping.keys()))}
 
 
-adjusted_actions_maps = {x: zero_adjust_map(y) for x, y in actions_maps.items()}
+adjusted_actions_maps = {name: zero_adjust_map(m) for name, m in actions_maps.items()}

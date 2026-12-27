@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "skeleton-action-classification"
+version = "0.2.0"
+description = "Skeleton-based human action classification pipeline (ST-GCN++ & 2P-GCN)"
+readme = "readme.md"
+requires-python = ">=3.10"
+dependencies = [
+    "easydict>=1.10",
+    "numpy>=1.26",
+    "opencv-python>=4.9.0.80",
+    "pydantic>=2.0",
+    "PyYAML>=6.0",
+    "scikit-learn>=1.4.2",
+    "scipy>=1.12",
+    "torch>=2.1",
+    "tqdm>=4.66",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.4",
+]
+
+[project.scripts]
+skeleton-action = "runner:main"
+
+[tool.setuptools.packages.find]
+include = ["datasets*", "models*", "pose_estimation*", "preprocessing*", "procedures*", "shared*"]
+
+[tool.pytest.ini_options]
+testpaths = ["datasets", "preprocessing", "shared", "tests"]
+python_files = ["test_*.py"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+ignore = ["E501"]
