@@ -1,46 +1,58 @@
-dataset: ntu120_mutual
+name: 2pgcn_mutual120xset_base
+skeleton_type: coco17
+model_type: 2pgcn
 device: cuda:0
+features:
+- - joints
+  - joints_relative
+- - bones
+  - bone_angles
+- - joint_motion
+  - joint_accel
+- - bone_motion
+  - bone_accel
+window_length: 64
+samples_per_window: 32
+interlace: 16
+symmetry_processing: true
+copy_pad: false
+labeling: spatial
+graph_type: mutual-inter
+normalization_type: spine_align
+train_config:
+  epochs: 80
+  train_file: ./data/prepped_data/ap_test1/ntu120_mutual_xset.train.pkl
+  train_batch_size: 32
+  num_workers: 4
+  sgd_lr: 0.1
+  sgd_momentum: 0.9
+  sgd_weight_decay: 0.0002
+  sgd_nesterov: true
+  cosine_shed_eta_min: 0.0001
+  use_scale_augment: false
+  scale_value: 0.2
+  keep_best_n: 5
+  use_amp: false
+  use_compile: false
 eval_config:
-  eval_interval: 5
-  eval_last_n: 15
-  output_path: /media/barny/SSD4/MasterThesis/Data/logs/random/
+  test_file: ./data/prepped_data/ap_test1/ntu120_mutual_xset.test.pkl
   test_batch_size: 64
   test_clips_count: 8
-  test_file: /media/barny/SSD4/MasterThesis/Data/prepped_data/ap_test1/ntu120_mutual_xset.test.pkl
-features:
-  - joints,joints_relative
-  - bones,bone_angles
-  - joint_motion,joint_accel
-  - bone_motion,bone_accel
-graph_type: mutual-inter
-interlace: 16
-labeling: spatial
-log_folder: /media/barny/SSD4/MasterThesis/Data/logs/random/
-model_type: 2pgcn
-name: 2pgcn_mutual120xset_base
-normalization_type: spine_align
+  eval_interval: 5
+  eval_last_n: 15
 pose_config:
-  detector_batch_size: 5
+  dataset_name: ntu
   detector_cfg: ./configs/detector/yolov3-spp.cfg
-  detector_queue_size: 256
   detector_weights: ./weights/detector/yolov3-spp.weights
+  estimation_cfg: ./configs/alphapose/256x192_res50_lr1e-3_1x.yaml
+  estimation_weights: ./weights/alphapose/fast_res50_256x192.pth
+  detector_batch_size: 5
+  detector_queue_size: 256
   estimation_batch_size: 8
   estimation_queue_size: 64
-  estimation_weights: ./weights/alphapose/fast_res50_256x192.pth
 prep_config:
-  alphapose_skeletons: true
-  box_conf_max_frames: 0.9
-  box_conf_max_total: 0.9
-  box_conf_threshold: 0.7
-  keypoint_fill_type: interpolation
-  max_body_count: 2
-  max_pose_conf_threshold: 0.55
-  missing_file: ''
-  pose_tracking_height_ratio: 0.55
-  pose_tracking_threshold: 90
-  pose_tracking_width_ratio: 1.8
   processes: 12
-  remove_missing_from_file: false
+  missing_file: ''
   split_strategy:
   - ntu_xsub
   - ntu_xview
@@ -50,29 +62,26 @@ prep_config:
   - ntu_mutual_xview
   - ntu120_mutual_xset
   - ntu120_mutual_xsub
-  transform_to_combined: false
-  use_3d_points: false
   use_box_conf: true
-  use_confidence_selection: false
+  box_conf_threshold: 0.7
+  box_conf_max_total: 0.9
+  box_conf_max_frames: 0.9
   use_max_pose_conf: true
-  use_motion_selection: true
+  max_pose_conf_threshold: 0.55
   use_nms: true
-  use_order_selection: false
-  use_size_selection: false
   use_tracking: true
-samples_per_window: 32
-skeleton_type: coco17
-symmetry_processing: true
-train_config:
-  cosine_shed_eta_min: 0.0001
-  epochs: 80
-  keep_best_n: 5
-  scale_value: 0.2
-  sgd_lr: 0.1
-  sgd_momentum: 0.9
-  sgd_nesterov: true
-  sgd_weight_decay: 0.0002
-  train_batch_size: 32
-  train_file: /media/barny/SSD4/MasterThesis/Data/prepped_data/ap_test1/ntu120_mutual_xset.train.pkl
-  use_scale_augment: false
-window_length: 64
+  pose_tracking_threshold: 90
+  pose_tracking_width_ratio: 1.8
+  pose_tracking_height_ratio: 0.55
+  use_motion_selection: true
+  use_size_selection: false
+  use_confidence_selection: false
+  use_order_selection: false
+  max_body_count: 2
+  keypoint_fill_type: interpolation
+  transform_to_combined: false
+  alphapose_skeletons: true
+  remove_missing_from_file: false
+  use_3d_points: false
+log_folder: ./data/logs/random/
+dataset: ntu120_mutual
